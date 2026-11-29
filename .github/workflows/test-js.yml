@@ -4,7 +4,7 @@ name: JS Tests
 # every push to main. The test-packages sharding loop and the test-projects
 # discovery loop live here exactly once so pr.yml and main.yml cannot drift.
 #
-# Both jobs consume the pre-built `build-output` artifact via restore-build —
+# Both jobs consume the pre-built `build-output` artifact via restore-build -
 # the caller's build job is the single source of truth.
 
 on:
@@ -15,41 +15,39 @@ permissions:
 
 jobs:
   test-packages:
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-32
     timeout-minutes: 10
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        shard-index: [1, 2, 3]
-        shard-total: [3]
+        shard-index: [1, 2, 3, 4]
+        shard-total: [4]
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Restore pre-built workspace
         uses: $/.github/actions/restore-build
-      - name: Check built declaration alias imports
-        if: matrix.shard-index == 1
-        run: pnpm lint:check:dist-dts-aliases
-      - name: Check contributor README generation
-        if: matrix.shard-index == 1
+      # Run the fast auxiliary checks in parallel on the lightest shard so they
+      # never add serial latency to the heaviest package test shard.
+      - name: Run auxiliary checks and script tests
+        if: matrix.shard-index == 4
         run: |
-          pnpm exec tsc --project .github/actions/update-contributors/tsconfig.json
-          pnpm vitest .github/actions/update-contributors --run
-      - name: Check documentation scripts
-        if: matrix.shard-index == 1
-        run: |
-          pnpm exec tsc --project documentation/assets/tsconfig.test.json
-          pnpm vitest documentation/assets --run
-      - name: Check jsDelivr purge workflow and script
-        if: matrix.shard-index == 1
-        run: pnpm vitest tooling/scripts/purge-jsdelivr --run
-      - name: Run NestJS example end-to-end tests
-        if: matrix.shard-index == 1
-        run: pnpm --filter '@scalar-examples/nestjs-api-reference-*' test:e2e --runInBand
-      - name: Test API Reference bundle size reporting
-        if: matrix.shard-index == 1
-        run: pnpm --filter @scalar-internal/build-scripts exec vitest run bundle-size.test.ts
+          set -euo pipefail
+          pids=()
+          pnpm lint:check:dist-dts-aliases & pids+=($!)
+          (pnpm exec tsc --project .github/actions/update-contributors/tsconfig.json && pnpm vitest .github/actions/update-contributors --run) & pids+=($!)
+          (pnpm exec tsc --project documentation/assets/tsconfig.test.json && pnpm vitest documentation/assets --run) & pids+=($!)
+          pnpm vitest tooling/scripts/purge-jsdelivr --run & pids+=($!)
+          pnpm --filter '@scalar-examples/nestjs-api-reference-*' test:e2e --runInBand & pids+=($!)
+          pnpm --filter @scalar-internal/build-scripts exec vitest run bundle-size.test.ts & pids+=($!)
+          status=0
+          for pid in "${pids[@]}"; do
+            if ! wait "$pid"; then
+              status=1
+            fi
+          done
+          exit "$status"
       # Packages are spread across shards by their rough test duration, so the
       # few slow suites never pile up on one shard. Every shard runs the same
       # deterministic greedy assignment (heaviest package to the lightest
@@ -117,12 +115,12 @@ jobs:
             echo "No packages assigned to this shard, skipping."
             exit 0
           fi
-          pnpm turbo "${args[@]}" --only test
+          pnpm turbo "${args[@]}" --concurrency=100% --only test
 
   # pnpm workspaces under projects/* with a `test` script. Excludes
-  # projects/proxy-scalar-com (Go) — those run in test-proxy-server.
+  # projects/proxy-scalar-com (Go) - those run in test-proxy-server.
   test-projects:
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-16
     timeout-minutes: 15
     permissions:
       contents: read
@@ -146,4 +144,4 @@ jobs:
           fi
           # `--only`: the packages these projects depend on are already
           # restored from the build artifact, so do not rebuild them.
-          pnpm turbo "${args[@]}" --only test
+          pnpm turbo "${args[@]}" --concurrency=100% --only test

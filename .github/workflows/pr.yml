@@ -32,7 +32,7 @@ jobs:
   build:
     # Every other JS job waits on this one, and a PR's first push builds with
     # an empty turbo cache, so the extra cores pay for themselves here.
-    runs-on: blacksmith-8vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-32
     timeout-minutes: 10
     permissions:
       contents: read
@@ -78,7 +78,7 @@ jobs:
           compression-level: 0
 
   check-changes:
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-8
     timeout-minutes: 5
     permissions:
       contents: read
@@ -103,7 +103,7 @@ jobs:
 
   format:
     if: github.event_name == 'pull_request'
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-16
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
@@ -118,14 +118,19 @@ jobs:
       # Install only root dependencies
       - name: Install dev dependencies
         run: pnpm install --filter .
-      - name: Check code quality
-        run: pnpm lint:check
-      - name: Check formatting
-        run: pnpm format:check
+      - name: Check code quality and formatting
+        run: |
+          set -euo pipefail
+          pnpm lint:check & p1=$!
+          pnpm format:check & p2=$!
+          status=0
+          wait "$p1" || status=1
+          wait "$p2" || status=1
+          exit "$status"
 
   lint-icons:
     if: needs.check-changes.outputs.icons_changed == 'true'
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-8
     timeout-minutes: 15
     needs: [build, check-changes]
     permissions:
@@ -147,7 +152,7 @@ jobs:
 
   lint-galaxy:
     if: needs.check-changes.outputs.galaxy_changed == 'true'
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-8
     timeout-minutes: 10
     needs: [check-changes]
     permissions:
@@ -217,7 +222,7 @@ jobs:
   bundle-size:
     needs: [build]
     if: github.event_name == 'pull_request'
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-8
     timeout-minutes: 5
     continue-on-error: true
     outputs:
@@ -327,7 +332,7 @@ jobs:
   bundle-size-comment:
     needs: [bundle-size]
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') && (needs.bundle-size.outputs.comment_required == 'true' || needs.bundle-size.outputs.comment_required == 'false')
-    runs-on: ubuntu-slim
+    runs-on: graphide-linux-x64-4
     timeout-minutes: 5
     permissions:
       pull-requests: write
@@ -348,7 +353,7 @@ jobs:
   bundle-size-approval:
     needs: [bundle-size]
     if: needs.bundle-size.outputs.approval_required == 'true'
-    runs-on: ubuntu-slim
+    runs-on: graphide-linux-x64-4
     timeout-minutes: 1
     permissions: {}
     # Keep this environment's required reviewers in sync with the API Reference code owners.
@@ -360,7 +365,7 @@ jobs:
 
   types:
     needs: [build]
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-32
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
@@ -385,7 +390,7 @@ jobs:
   # The cache stays off for the same reason as in the types job above.
   build-apps:
     needs: [build]
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-32
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
@@ -393,7 +398,7 @@ jobs:
         uses: $/.github/actions/restore-build
       - name: Build examples, projects and tooling
         run: >-
-          pnpm turbo --only --cache=local:
+          pnpm turbo --concurrency=100% --only --cache=local:
           --filter './examples/**'
           --filter './projects/*'
           --filter '!./projects/proxy-scalar-com'
@@ -403,7 +408,7 @@ jobs:
   knip:
     if: github.event_name == 'pull_request'
     needs: [build]
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-16
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
@@ -425,16 +430,10 @@ jobs:
 
   test-integrations:
     needs: [build]
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-16
     container:
       image: scalarapi/playwright-runner:1.65.1
       options: --privileged
-      env:
-        VM_ID: ${{ env.VM_ID }}
-        GITHUB_REPO_NAME: ${{ env.GITHUB_REPO_NAME }}
-        BLACKSMITH_STICKYDISK_TOKEN: ${{ env.BLACKSMITH_STICKYDISK_TOKEN }}
-        BLACKSMITH_INSTALLATION_MODEL_ID: ${{ env.BLACKSMITH_INSTALLATION_MODEL_ID }}
-        BLACKSMITH_REGION: ${{ env.BLACKSMITH_REGION }}
     env:
       HOME: '/root'
     timeout-minutes: 10
@@ -449,8 +448,7 @@ jobs:
         run: pnpm --filter @scalar/nuxt test:e2e
 
   test-proxy-server:
-    needs: [build]
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-8
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
@@ -464,7 +462,7 @@ jobs:
 
   test-server-side-rendering:
     needs: [build]
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-8
     timeout-minutes: 10
     permissions:
       contents: read
@@ -483,17 +481,11 @@ jobs:
   test-block-snapshots:
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.head_ref == 'main'
     needs: [build]
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-16
     environment: production-netlify
     container:
       image: scalarapi/playwright-runner:1.65.1
       options: --privileged
-      env:
-        VM_ID: ${{ env.VM_ID }}
-        GITHUB_REPO_NAME: ${{ env.GITHUB_REPO_NAME }}
-        BLACKSMITH_STICKYDISK_TOKEN: ${{ env.BLACKSMITH_STICKYDISK_TOKEN }}
-        BLACKSMITH_INSTALLATION_MODEL_ID: ${{ env.BLACKSMITH_INSTALLATION_MODEL_ID }}
-        BLACKSMITH_REGION: ${{ env.BLACKSMITH_REGION }}
     permissions:
       contents: read
       pull-requests: write
@@ -509,7 +501,7 @@ jobs:
       - name: Run e2e tests (@scalar/blocks)
         run: pnpm --filter blocks test:e2e:storybook:ci
         # Only when the PR is from the same repository
-      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') }}
+      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') && vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS != '' }}
         name: Deploy Playwright Report to Netlify
         continue-on-error: true
         run: |
@@ -520,7 +512,7 @@ jobs:
             --filter @scalar/blocks \
             --alias=${{env.DEPLOY_ID}}
         # Only when the PR is from the same repository
-      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') }}
+      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') && vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS != '' }}
         name: Add Netlify Playwright Report URL to the PR
         continue-on-error: true
         uses: daun/playwright-report-summary@v4.0.0
@@ -533,17 +525,11 @@ jobs:
 
   test-e2e-api-reference:
     needs: [build]
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-32
     environment: production-netlify
     container:
       image: scalarapi/playwright-runner:1.65.1
       options: --privileged
-      env:
-        VM_ID: ${{ env.VM_ID }}
-        GITHUB_REPO_NAME: ${{ env.GITHUB_REPO_NAME }}
-        BLACKSMITH_STICKYDISK_TOKEN: ${{ env.BLACKSMITH_STICKYDISK_TOKEN }}
-        BLACKSMITH_INSTALLATION_MODEL_ID: ${{ env.BLACKSMITH_INSTALLATION_MODEL_ID }}
-        BLACKSMITH_REGION: ${{ env.BLACKSMITH_REGION }}
     permissions:
       contents: read
       pull-requests: write
@@ -564,7 +550,7 @@ jobs:
       - name: Run documentation browser tests
         run: pnpm exec playwright test documentation/playwright/test
         # Only when the PR is from the same repository
-      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') }}
+      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') && vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS != '' }}
         name: Deploy Playwright Report to Netlify
         continue-on-error: true
         run: |
@@ -575,7 +561,7 @@ jobs:
             --filter @scalar/components \
             --alias=${{env.DEPLOY_ID}}
         # Only when the PR is from the same repository
-      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') }}
+      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') && vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS != '' }}
         name: Add Netlify Playwright Report URL to the PR
         continue-on-error: true
         uses: daun/playwright-report-summary@v4.0.0
@@ -591,17 +577,11 @@ jobs:
 
   test-e2e-scalar-app:
     needs: [build]
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-16
     environment: production-netlify
     container:
       image: scalarapi/playwright-runner:1.65.1
       options: --privileged
-      env:
-        VM_ID: ${{ env.VM_ID }}
-        GITHUB_REPO_NAME: ${{ env.GITHUB_REPO_NAME }}
-        BLACKSMITH_STICKYDISK_TOKEN: ${{ env.BLACKSMITH_STICKYDISK_TOKEN }}
-        BLACKSMITH_INSTALLATION_MODEL_ID: ${{ env.BLACKSMITH_INSTALLATION_MODEL_ID }}
-        BLACKSMITH_REGION: ${{ env.BLACKSMITH_REGION }}
     permissions:
       contents: read
       pull-requests: write
@@ -615,7 +595,7 @@ jobs:
         run: echo "DEPLOY_ID=$(pnpx uuid)" >> "$GITHUB_ENV" && echo $DEPLOY_ID
       - name: Run e2e tests (scalar-app)
         run: pnpm --filter scalar-app test:e2e:ci
-      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') }}
+      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') && vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS != '' }}
         name: Deploy Playwright Report to Netlify
         run: |
           pnpm dlx --ignore-scripts netlify@${{ env.NETLIFY_CLI_VERSION }} deploy --no-build --dir "./projects/scalar-app/playwright-report" \
@@ -624,7 +604,7 @@ jobs:
             --auth ${{ secrets.NETLIFY_AUTH_TOKEN }} \
             --filter @scalar/components \
             --alias=${{env.DEPLOY_ID}}
-      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') }}
+      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') && vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS != '' }}
         name: Add Netlify Playwright Report URL to the PR
         uses: daun/playwright-report-summary@v4.0.0
         with:
@@ -637,17 +617,11 @@ jobs:
   test-component-snapshots:
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.head_ref == 'main'
     needs: [build]
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-32
     environment: production-netlify
     container:
       image: scalarapi/playwright-runner:1.65.1
       options: --privileged
-      env:
-        VM_ID: ${{ env.VM_ID }}
-        GITHUB_REPO_NAME: ${{ env.GITHUB_REPO_NAME }}
-        BLACKSMITH_STICKYDISK_TOKEN: ${{ env.BLACKSMITH_STICKYDISK_TOKEN }}
-        BLACKSMITH_INSTALLATION_MODEL_ID: ${{ env.BLACKSMITH_INSTALLATION_MODEL_ID }}
-        BLACKSMITH_REGION: ${{ env.BLACKSMITH_REGION }}
     permissions:
       contents: read
       pull-requests: write
@@ -661,7 +635,7 @@ jobs:
       - name: Run e2e tests (@scalar/components)
         run: pnpm --filter components test:e2e:ci
         # Only when the PR is from the same repository
-      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') }}
+      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') && vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS != '' }}
         name: Deploy Playwright Report to Netlify
         continue-on-error: true
         run: |
@@ -672,7 +646,7 @@ jobs:
             --filter @scalar/components \
             --alias=${{env.DEPLOY_ID}}
         # Only when the PR is from the same repository
-      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') }}
+      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') && vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS != '' }}
         name: Add Netlify Playwright Report URL to the PR
         continue-on-error: true
         uses: daun/playwright-report-summary@v4.0.0
@@ -707,7 +681,8 @@ jobs:
       needs.build.result == 'success' &&
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      !contains(github.actor, '[bot]')
+      !contains(github.actor, '[bot]') &&
+      vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS != ''
     needs: [check-changes, build]
     uses: ./.github/workflows/deploy-previews.yml
     with:
@@ -730,9 +705,10 @@ jobs:
        needs.deploy-previews.outputs.registry-preview-url != '') &&
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      !contains(github.actor, '[bot]')
+      !contains(github.actor, '[bot]') &&
+      vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS != ''
     needs: [deploy-previews]
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-4
     timeout-minutes: 5
     permissions:
       pull-requests: write
@@ -775,7 +751,7 @@ jobs:
   verify-generated-docs:
     name: Verify generated docs PR
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: graphide-linux-x64-4
     timeout-minutes: 5
     permissions:
       contents: read
@@ -805,7 +781,7 @@ jobs:
 
   required-jobs-pull-requests:
     if: ${{ always() && github.event_name == 'pull_request' }}
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-4
     timeout-minutes: 1
     permissions: {}
     needs:
