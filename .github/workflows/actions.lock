@@ -72,7 +72,6 @@ workflows:
         - 'actions/setup-go@v7.1.0'
         - 'actions/setup-node@v7.1.0'
         - 'actions/upload-artifact@v7.0.2'
-        - 'daun/playwright-report-summary@v4.0.0'
         - 'pnpm/action-setup@v6.1.1'
         - 'step-security/changed-files@v47.0.5'
         - 'thollander/actions-comment-pull-request@v3.0.1'
@@ -248,11 +247,6 @@ dependencies:
         commit: 'sha1-953926a2e2182532811c01a25e53647d93bf07c0'
         owner_id: 314135
         repo_id: 213471363
-    'daun/playwright-report-summary@v4.0.0':
-        ref: 'v4.0.0'
-        commit: 'sha1-8bb85779022480a59ed8d33d9a4b8bda1c67666b'
-        owner_id: 22225348
-        repo_id: 688555811
     'docker/login-action@v4.5.0':
         ref: 'v4.5.0'
         commit: 'sha1-06fb636fac595d6fb4b28a5dfcb21a6f5091859c'
