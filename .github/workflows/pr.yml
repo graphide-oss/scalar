@@ -410,7 +410,8 @@ jobs:
         uses: $/.github/actions/restore-build
       - name: Build Nuxt playground
         if: matrix.shard == 1
-        run: pnpm turbo --concurrency=100% --only --cache=local: --filter @scalar-examples/nuxt-playground build
+        run: |
+          pnpm turbo --concurrency=100% --only --cache=local: --filter @scalar-examples/nuxt-playground build
       - name: Build remaining examples, projects and tooling
         if: matrix.shard == 2
         run: >-
