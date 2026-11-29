@@ -4,7 +4,7 @@ name: JS Tests
 # every push to main. The test-packages sharding loop and the test-projects
 # discovery loop live here exactly once so pr.yml and main.yml cannot drift.
 #
-# Both jobs consume the pre-built `build-output` artifact via restore-build —
+# All shards consume the pre-built `build-output` artifact via restore-build -
 # the caller's build job is the single source of truth.
 
 on:
@@ -15,57 +15,74 @@ permissions:
 
 jobs:
   test-packages:
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-8
     timeout-minutes: 10
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        shard-index: [1, 2, 3]
-        shard-total: [3]
+        shard-index: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        shard-total: [10]
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Restore pre-built workspace
         uses: $/.github/actions/restore-build
-      - name: Check built declaration alias imports
+      - name: Run shard 1 (api-reference 1/4)
         if: matrix.shard-index == 1
-        run: pnpm lint:check:dist-dts-aliases
-      - name: Check contributor README generation
-        if: matrix.shard-index == 1
+        shell: bash
+        run: pnpm --filter @scalar/api-reference exec vitest --run --shard=1/4
+      - name: Run shard 2 (api-reference 2/4)
+        if: matrix.shard-index == 2
+        shell: bash
+        run: pnpm --filter @scalar/api-reference exec vitest --run --shard=2/4
+      - name: Run shard 3 (api-reference 3/4)
+        if: matrix.shard-index == 3
+        shell: bash
+        run: pnpm --filter @scalar/api-reference exec vitest --run --shard=3/4
+      - name: Run shard 4 (api-reference 4/4 + auxiliary checks)
+        if: matrix.shard-index == 4
+        shell: bash
         run: |
-          pnpm exec tsc --project .github/actions/update-contributors/tsconfig.json
-          pnpm vitest .github/actions/update-contributors --run
-      - name: Check documentation scripts
-        if: matrix.shard-index == 1
+          set -euo pipefail
+          pids=()
+          pnpm --filter @scalar/api-reference exec vitest --run --shard=4/4 & pids+=($!)
+          pnpm lint:check:dist-dts-aliases & pids+=($!)
+          (pnpm exec tsc --project .github/actions/update-contributors/tsconfig.json && pnpm vitest .github/actions/update-contributors --run) & pids+=($!)
+          (pnpm exec tsc --project documentation/assets/tsconfig.test.json && pnpm vitest documentation/assets --run) & pids+=($!)
+          pnpm vitest tooling/scripts/purge-jsdelivr --run & pids+=($!)
+          pnpm --filter '@scalar-examples/nestjs-api-reference-*' test:e2e --runInBand & pids+=($!)
+          pnpm --filter @scalar-internal/build-scripts exec vitest run bundle-size.test.ts & pids+=($!)
+          status=0
+          for pid in "${pids[@]}"; do
+            if ! wait "$pid"; then
+              status=1
+            fi
+          done
+          exit "$status"
+      - name: Run shard 5 (api-client 1/2 + integration unit tests)
+        if: matrix.shard-index == 5
+        shell: bash
         run: |
-          pnpm exec tsc --project documentation/assets/tsconfig.test.json
-          pnpm vitest documentation/assets --run
-      - name: Check jsDelivr purge workflow and script
-        if: matrix.shard-index == 1
-        run: pnpm vitest tooling/scripts/purge-jsdelivr --run
-      - name: Run NestJS example end-to-end tests
-        if: matrix.shard-index == 1
-        run: pnpm --filter '@scalar-examples/nestjs-api-reference-*' test:e2e --runInBand
-      - name: Test API Reference bundle size reporting
-        if: matrix.shard-index == 1
-        run: pnpm --filter @scalar-internal/build-scripts exec vitest run bundle-size.test.ts
-      # Packages are spread across shards by their rough test duration, so the
-      # few slow suites never pile up on one shard. Every shard runs the same
-      # deterministic greedy assignment (heaviest package to the lightest
-      # shard) and keeps only its own packages.
-      #
-      # `--only` skips the `^build` dependencies: restore-build already put
-      # every dist/ in place, and letting turbo rebuild them on a cache miss
-      # used to cost each shard a minute or more.
-      - name: Run tests
+          set -euo pipefail
+          pnpm --filter @scalar/api-client exec vitest --run --shard=1/2 & p1=$!
+          pnpm turbo --filter './integrations/**' --concurrency=100% --only test & p2=$!
+          status=0
+          wait "$p1" || status=1
+          wait "$p2" || status=1
+          exit "$status"
+      - name: Run shard 6 (api-client 2/2)
+        if: matrix.shard-index == 6
+        shell: bash
+        run: pnpm --filter @scalar/api-client exec vitest --run --shard=2/2
+      - name: Run remaining package tests (shards 7, 8, and 9)
+        if: matrix.shard-index == 7 || matrix.shard-index == 8 || matrix.shard-index == 9
+        shell: bash
         run: |
           # Rough test durations in seconds, measured in CI. Only the suites
           # that dominate the run are listed; everything else counts as 5.
-          # Update these when a suite grows or shrinks a lot.
+          # api-reference (shards 1-4) and api-client (shards 5-6) run above.
           declare -A weights=(
-            [api-reference]=160
-            [api-client]=140
             [components]=110
             [blocks]=110
             [workspace-store]=60
@@ -86,13 +103,15 @@ jobs:
             [oas-utils]=15
             [json-magic]=10
           )
-          shard_total=${{ matrix.shard-total }}
-          shard_index=${{ matrix.shard-index }}
+          shard_total=3
+          shard_index=$(( ${{ matrix.shard-index }} - 6 ))
 
           entries=()
           for dir in packages/*/; do
+            name=$(basename "$dir")
+            [ "$name" = 'api-reference' ] && continue
+            [ "$name" = 'api-client' ] && continue
             if grep -q '"test"' "${dir}package.json" 2>/dev/null; then
-              name=$(basename "$dir")
               entries+=("${weights[$name]:-5} ${dir%/}")
             fi
           done
@@ -112,25 +131,15 @@ jobs:
             fi
           done < <(printf '%s\n' "${entries[@]}" | sort -k1,1nr -k2,2)
 
-          echo "Estimated shard weights: ${totals[*]}"
+          echo "Estimated shard weights (remaining packages): ${totals[*]}"
           if [ ${#args[@]} -eq 0 ]; then
             echo "No packages assigned to this shard, skipping."
             exit 0
           fi
-          pnpm turbo "${args[@]}" --only test
-
-  # pnpm workspaces under projects/* with a `test` script. Excludes
-  # projects/proxy-scalar-com (Go) — those run in test-proxy-server.
-  test-projects:
-    runs-on: blacksmith-4vcpu-ubuntu-2204
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - name: Restore pre-built workspace
-        uses: $/.github/actions/restore-build
-      - name: Run project tests
+          pnpm turbo "${args[@]}" --concurrency=100% --only test
+      - name: Run shard 10 (project tests)
+        if: matrix.shard-index == 10
+        shell: bash
         run: |
           args=()
           for dir in projects/*/; do
@@ -144,6 +153,4 @@ jobs:
             echo "No projects with a pnpm test script (excluding Go proxy), skipping."
             exit 0
           fi
-          # `--only`: the packages these projects depend on are already
-          # restored from the build artifact, so do not rebuild them.
-          pnpm turbo "${args[@]}" --only test
+          pnpm turbo "${args[@]}" --concurrency=100% --only test

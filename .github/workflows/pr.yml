@@ -32,7 +32,7 @@ jobs:
   build:
     # Every other JS job waits on this one, and a PR's first push builds with
     # an empty turbo cache, so the extra cores pay for themselves here.
-    runs-on: blacksmith-8vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-8
     timeout-minutes: 10
     permissions:
       contents: read
@@ -78,7 +78,7 @@ jobs:
           compression-level: 0
 
   check-changes:
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-4
     timeout-minutes: 5
     permissions:
       contents: read
@@ -103,7 +103,7 @@ jobs:
 
   format:
     if: github.event_name == 'pull_request'
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-8
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
@@ -112,20 +112,22 @@ jobs:
         uses: actions/setup-node@v7.1.0
         with:
           node-version-file: '.nvmrc'
-          cache: 'pnpm'
-          # prettier and biome versions are pinned in package.json
-          cache-dependency-path: 'package.json'
       # Install only root dependencies
       - name: Install dev dependencies
         run: pnpm install --filter .
-      - name: Check code quality
-        run: pnpm lint:check
-      - name: Check formatting
-        run: pnpm format:check
+      - name: Check code quality and formatting
+        run: |
+          set -euo pipefail
+          pnpm lint:check & p1=$!
+          pnpm format:check & p2=$!
+          status=0
+          wait "$p1" || status=1
+          wait "$p2" || status=1
+          exit "$status"
 
   lint-icons:
     if: needs.check-changes.outputs.icons_changed == 'true'
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-8
     timeout-minutes: 15
     needs: [build, check-changes]
     permissions:
@@ -147,7 +149,7 @@ jobs:
 
   lint-galaxy:
     if: needs.check-changes.outputs.galaxy_changed == 'true'
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-8
     timeout-minutes: 10
     needs: [check-changes]
     permissions:
@@ -217,7 +219,7 @@ jobs:
   bundle-size:
     needs: [build]
     if: github.event_name == 'pull_request'
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-4
     timeout-minutes: 5
     continue-on-error: true
     outputs:
@@ -327,7 +329,7 @@ jobs:
   bundle-size-comment:
     needs: [bundle-size]
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') && (needs.bundle-size.outputs.comment_required == 'true' || needs.bundle-size.outputs.comment_required == 'false')
-    runs-on: ubuntu-slim
+    runs-on: graphide-linux-x64-4
     timeout-minutes: 5
     permissions:
       pull-requests: write
@@ -348,7 +350,7 @@ jobs:
   bundle-size-approval:
     needs: [bundle-size]
     if: needs.bundle-size.outputs.approval_required == 'true'
-    runs-on: ubuntu-slim
+    runs-on: graphide-linux-x64-4
     timeout-minutes: 1
     permissions: {}
     # Keep this environment's required reviewers in sync with the API Reference code owners.
@@ -360,8 +362,12 @@ jobs:
 
   types:
     needs: [build]
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-8
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Restore pre-built workspace
@@ -374,9 +380,14 @@ jobs:
       # stay off. With `--only`, a task's hash no longer covers the packages
       # it depends on, so a cached pass would be replayed even after an
       # upstream package changed its types.
-      - name: Check types
+      - name: Check types (api-reference)
+        if: matrix.shard == 1
         run: |
-          pnpm turbo ${{ env.TURBO_FLAGS }} --only --cache=local: types:check
+          pnpm turbo --concurrency=100% --only --cache=local: --filter @scalar/api-reference types:check
+      - name: Check types (remaining packages)
+        if: matrix.shard == 2
+        run: |
+          pnpm turbo ${{ env.TURBO_FLAGS }} --only --cache=local: --filter '!@scalar/api-reference' types:check
 
   # Builds the examples, projects and tooling that the build job leaves out
   # (it only builds packages and integrations). They depend on those packages,
@@ -385,16 +396,28 @@ jobs:
   # The cache stays off for the same reason as in the types job above.
   build-apps:
     needs: [build]
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-8
     timeout-minutes: 10
+    env:
+      NODE_OPTIONS: '--max-old-space-size=6144'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Restore pre-built workspace
         uses: $/.github/actions/restore-build
-      - name: Build examples, projects and tooling
+      - name: Build Nuxt playground
+        if: matrix.shard == 1
+        run: |
+          pnpm turbo --concurrency=100% --only --cache=local: --filter @scalar-examples/nuxt-playground build
+      - name: Build remaining examples, projects and tooling
+        if: matrix.shard == 2
         run: >-
-          pnpm turbo --only --cache=local:
+          pnpm turbo --concurrency=100% --only --cache=local:
           --filter './examples/**'
+          --filter '!@scalar-examples/nuxt-playground'
           --filter './projects/*'
           --filter '!./projects/proxy-scalar-com'
           --filter './tooling/**'
@@ -403,7 +426,7 @@ jobs:
   knip:
     if: github.event_name == 'pull_request'
     needs: [build]
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-4
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
@@ -423,34 +446,8 @@ jobs:
     needs: [build]
     uses: ./.github/workflows/test-js.yml
 
-  test-integrations:
-    needs: [build]
-    runs-on: blacksmith-4vcpu-ubuntu-2204
-    container:
-      image: scalarapi/playwright-runner:1.65.1
-      options: --privileged
-      env:
-        VM_ID: ${{ env.VM_ID }}
-        GITHUB_REPO_NAME: ${{ env.GITHUB_REPO_NAME }}
-        BLACKSMITH_STICKYDISK_TOKEN: ${{ env.BLACKSMITH_STICKYDISK_TOKEN }}
-        BLACKSMITH_INSTALLATION_MODEL_ID: ${{ env.BLACKSMITH_INSTALLATION_MODEL_ID }}
-        BLACKSMITH_REGION: ${{ env.BLACKSMITH_REGION }}
-    env:
-      HOME: '/root'
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - name: Restore pre-built workspace
-        uses: $/.github/actions/restore-build
-      - name: Run tests
-        run: pnpm turbo --filter './integrations/**' --only test
-        # For now we will integrate the E2E tests with the integrations tests as they are quite fast and this avoids another job.
-      - name: Run e2e tests
-        run: pnpm --filter @scalar/nuxt test:e2e
-
   test-proxy-server:
-    needs: [build]
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-4
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
@@ -464,7 +461,7 @@ jobs:
 
   test-server-side-rendering:
     needs: [build]
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-4
     timeout-minutes: 10
     permissions:
       contents: read
@@ -480,208 +477,59 @@ jobs:
           grep -q "User account created successfully" /tmp/response.html
         timeout-minutes: 2
 
-  test-block-snapshots:
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.head_ref == 'main'
+  test-e2e:
     needs: [build]
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-8
     environment: production-netlify
     container:
       image: scalarapi/playwright-runner:1.65.1
       options: --privileged
-      env:
-        VM_ID: ${{ env.VM_ID }}
-        GITHUB_REPO_NAME: ${{ env.GITHUB_REPO_NAME }}
-        BLACKSMITH_STICKYDISK_TOKEN: ${{ env.BLACKSMITH_STICKYDISK_TOKEN }}
-        BLACKSMITH_INSTALLATION_MODEL_ID: ${{ env.BLACKSMITH_INSTALLATION_MODEL_ID }}
-        BLACKSMITH_REGION: ${{ env.BLACKSMITH_REGION }}
+    env:
+      HOME: '/root'
     permissions:
       contents: read
       pull-requests: write
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Restore pre-built workspace
         uses: $/.github/actions/restore-build
-      - name: Generate new DEPLOY_ID
-        run: echo "DEPLOY_ID=$(pnpx uuid)" >> "$GITHUB_ENV" && echo $DEPLOY_ID
-      - name: Build Storybook (@scalar/blocks)
-        run: pnpm --filter blocks build:storybook
-      - name: Run e2e tests (@scalar/blocks)
-        run: pnpm --filter blocks test:e2e:storybook:ci
-        # Only when the PR is from the same repository
-      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') }}
-        name: Deploy Playwright Report to Netlify
-        continue-on-error: true
+      - name: Run api-reference e2e shard 1/7 and docs tests
+        if: matrix.shard == 1
+        shell: bash
         run: |
-          pnpm dlx --ignore-scripts netlify@${{ env.NETLIFY_CLI_VERSION }} deploy --no-build --dir "./packages/blocks/playwright-report-storybook" \
-            --message "Deployed from GitHub (${{ env.DEPLOY_ID }})" \
-            --site ${{ vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS }} \
-            --auth ${{ secrets.NETLIFY_AUTH_TOKEN }} \
-            --filter @scalar/blocks \
-            --alias=${{env.DEPLOY_ID}}
-        # Only when the PR is from the same repository
-      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') }}
-        name: Add Netlify Playwright Report URL to the PR
-        continue-on-error: true
-        uses: daun/playwright-report-summary@v4.0.0
-        with:
-          comment-title: 'Scalar Blocks Snapshot Test Results'
-          icon-style: emojis
-          report-url: https://${{env.DEPLOY_ID}}--scalar-snapshots.netlify.app
-          report-file: packages/blocks/playwright-results-storybook.json
-          report-tag: test-blocks-snapshots
-
-  test-e2e-api-reference:
-    needs: [build]
-    runs-on: blacksmith-4vcpu-ubuntu-2204
-    environment: production-netlify
-    container:
-      image: scalarapi/playwright-runner:1.65.1
-      options: --privileged
-      env:
-        VM_ID: ${{ env.VM_ID }}
-        GITHUB_REPO_NAME: ${{ env.GITHUB_REPO_NAME }}
-        BLACKSMITH_STICKYDISK_TOKEN: ${{ env.BLACKSMITH_STICKYDISK_TOKEN }}
-        BLACKSMITH_INSTALLATION_MODEL_ID: ${{ env.BLACKSMITH_INSTALLATION_MODEL_ID }}
-        BLACKSMITH_REGION: ${{ env.BLACKSMITH_REGION }}
-    permissions:
-      contents: read
-      pull-requests: write
-    timeout-minutes: 15
-
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - name: Restore pre-built workspace
-        uses: $/.github/actions/restore-build
-      - name: Generate new DEPLOY_ID
-        run: echo "DEPLOY_ID=$(pnpx uuid)" >> "$GITHUB_ENV" && echo $DEPLOY_ID
-      - name: Build storybook (@scalar/api-reference)
-        run: pnpm --filter api-reference build:storybook
-      - name: Run storybook snapshot tests (@scalar/api-reference)
-        run: pnpm --filter api-reference test:e2e:storybook:ci
-      - name: Run e2e tests (@scalar/api-reference)
-        run: pnpm --filter api-reference test:e2e:ci
-      - name: Run documentation browser tests
-        run: pnpm exec playwright test documentation/playwright/test
-        # Only when the PR is from the same repository
-      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') }}
-        name: Deploy Playwright Report to Netlify
-        continue-on-error: true
-        run: |
-          pnpm dlx --ignore-scripts netlify@${{ env.NETLIFY_CLI_VERSION }} deploy --no-build --dir "./packages/api-reference/playwright-report" \
-            --message "Deployed from GitHub (${{ env.DEPLOY_ID }})" \
-            --site ${{ vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS }} \
-            --auth ${{ secrets.NETLIFY_AUTH_TOKEN }} \
-            --filter @scalar/components \
-            --alias=${{env.DEPLOY_ID}}
-        # Only when the PR is from the same repository
-      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') }}
-        name: Add Netlify Playwright Report URL to the PR
-        continue-on-error: true
-        uses: daun/playwright-report-summary@v4.0.0
-        with:
-          comment-title: 'Scalar References End to End Test Results'
-          icon-style: emojis
-          report-url: https://${{env.DEPLOY_ID}}--scalar-snapshots.netlify.app
-          report-file: packages/api-reference/playwright-results.json
-          report-tag: test-references-e2e
-          footer: |
-            > [!IMPORTANT]
-            > These tests include snapshots that may need to be updated if there are intentional changes to the UI components. To update the snapshots run `pnpm test:e2e --update-snapshots` in `packages/api-reference` and commit the changes.
-
-  test-e2e-scalar-app:
-    needs: [build]
-    runs-on: blacksmith-4vcpu-ubuntu-2204
-    environment: production-netlify
-    container:
-      image: scalarapi/playwright-runner:1.65.1
-      options: --privileged
-      env:
-        VM_ID: ${{ env.VM_ID }}
-        GITHUB_REPO_NAME: ${{ env.GITHUB_REPO_NAME }}
-        BLACKSMITH_STICKYDISK_TOKEN: ${{ env.BLACKSMITH_STICKYDISK_TOKEN }}
-        BLACKSMITH_INSTALLATION_MODEL_ID: ${{ env.BLACKSMITH_INSTALLATION_MODEL_ID }}
-        BLACKSMITH_REGION: ${{ env.BLACKSMITH_REGION }}
-    permissions:
-      contents: read
-      pull-requests: write
-    timeout-minutes: 15
-
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - name: Restore pre-built workspace
-        uses: $/.github/actions/restore-build
-      - name: Generate new DEPLOY_ID
-        run: echo "DEPLOY_ID=$(pnpx uuid)" >> "$GITHUB_ENV" && echo $DEPLOY_ID
-      - name: Run e2e tests (scalar-app)
-        run: pnpm --filter scalar-app test:e2e:ci
-      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') }}
-        name: Deploy Playwright Report to Netlify
-        run: |
-          pnpm dlx --ignore-scripts netlify@${{ env.NETLIFY_CLI_VERSION }} deploy --no-build --dir "./projects/scalar-app/playwright-report" \
-            --message "Deployed from GitHub (${{ env.DEPLOY_ID }})" \
-            --site ${{ vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS }} \
-            --auth ${{ secrets.NETLIFY_AUTH_TOKEN }} \
-            --filter @scalar/components \
-            --alias=${{env.DEPLOY_ID}}
-      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') }}
-        name: Add Netlify Playwright Report URL to the PR
-        uses: daun/playwright-report-summary@v4.0.0
-        with:
-          comment-title: 'Scalar App End to End Test Results'
-          icon-style: emojis
-          report-url: https://${{env.DEPLOY_ID}}--scalar-snapshots.netlify.app
-          report-file: projects/scalar-app/playwright-results.json
-          report-tag: test-scalar-app-e2e
-
-  test-component-snapshots:
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.head_ref == 'main'
-    needs: [build]
-    runs-on: blacksmith-4vcpu-ubuntu-2204
-    environment: production-netlify
-    container:
-      image: scalarapi/playwright-runner:1.65.1
-      options: --privileged
-      env:
-        VM_ID: ${{ env.VM_ID }}
-        GITHUB_REPO_NAME: ${{ env.GITHUB_REPO_NAME }}
-        BLACKSMITH_STICKYDISK_TOKEN: ${{ env.BLACKSMITH_STICKYDISK_TOKEN }}
-        BLACKSMITH_INSTALLATION_MODEL_ID: ${{ env.BLACKSMITH_INSTALLATION_MODEL_ID }}
-        BLACKSMITH_REGION: ${{ env.BLACKSMITH_REGION }}
-    permissions:
-      contents: read
-      pull-requests: write
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - name: Restore pre-built workspace
-        uses: $/.github/actions/restore-build
-      - name: Generate new DEPLOY_ID
-        run: echo "DEPLOY_ID=$(pnpx uuid)" >> "$GITHUB_ENV" && echo $DEPLOY_ID
-      - name: Run e2e tests (@scalar/components)
+          set -euo pipefail
+          pnpm --filter api-reference exec playwright test --shard=1/7 & p1=$!
+          pnpm exec playwright test documentation/playwright/test & p2=$!
+          status=0
+          wait "$p1" || status=1
+          wait "$p2" || status=1
+          exit "$status"
+      - name: Run api-reference e2e shard ${{ matrix.shard }}/7
+        if: matrix.shard >= 2 && matrix.shard <= 7
+        shell: bash
+        run: pnpm --filter api-reference exec playwright test --shard=${{ matrix.shard }}/7
+      - name: Run component snapshots (shard 8)
+        if: matrix.shard == 8
+        shell: bash
         run: pnpm --filter components test:e2e:ci
-        # Only when the PR is from the same repository
-      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') }}
-        name: Deploy Playwright Report to Netlify
-        continue-on-error: true
+      - name: Run storybook snapshots, scalar-app e2e, and integration tests (shard 9)
+        if: matrix.shard == 9
+        shell: bash
         run: |
-          pnpm dlx --ignore-scripts netlify@${{ env.NETLIFY_CLI_VERSION }} deploy --no-build --dir "./packages/components/playwright-report" \
-            --message "Deployed from GitHub (${{ env.DEPLOY_ID }})" \
-            --site ${{ vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS }} \
-            --auth ${{ secrets.NETLIFY_AUTH_TOKEN }} \
-            --filter @scalar/components \
-            --alias=${{env.DEPLOY_ID}}
-        # Only when the PR is from the same repository
-      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') }}
-        name: Add Netlify Playwright Report URL to the PR
-        continue-on-error: true
-        uses: daun/playwright-report-summary@v4.0.0
-        with:
-          comment-title: 'Scalar Components Snapshot Test Results'
-          icon-style: emojis
-          report-url: https://${{env.DEPLOY_ID}}--scalar-snapshots.netlify.app
-          report-file: packages/components/playwright-results.json
-          report-tag: test-components-snapshots
+          set -euo pipefail
+          (pnpm --filter api-reference build:storybook && pnpm --filter api-reference test:e2e:storybook:ci && pnpm --filter blocks build:storybook && pnpm --filter blocks test:e2e:storybook:ci) & p1=$!
+          pnpm --filter scalar-app test:e2e:ci & p2=$!
+          (pnpm turbo --filter './integrations/**' --concurrency=100% --only test && pnpm --filter @scalar/nuxt test:e2e) & p3=$!
+          status=0
+          wait "$p1" || status=1
+          wait "$p2" || status=1
+          wait "$p3" || status=1
+          exit "$status"
 
   # Path-gated integration build-tests (dotnet/java/rust/python/docker).
   integration-builds:
@@ -707,7 +555,8 @@ jobs:
       needs.build.result == 'success' &&
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      !contains(github.actor, '[bot]')
+      !contains(github.actor, '[bot]') &&
+      vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS != ''
     needs: [check-changes, build]
     uses: ./.github/workflows/deploy-previews.yml
     with:
@@ -730,9 +579,10 @@ jobs:
        needs.deploy-previews.outputs.registry-preview-url != '') &&
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      !contains(github.actor, '[bot]')
+      !contains(github.actor, '[bot]') &&
+      vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS != ''
     needs: [deploy-previews]
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-4
     timeout-minutes: 5
     permissions:
       pull-requests: write
@@ -775,7 +625,7 @@ jobs:
   verify-generated-docs:
     name: Verify generated docs PR
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: graphide-linux-x64-4
     timeout-minutes: 5
     permissions:
       contents: read
@@ -805,7 +655,7 @@ jobs:
 
   required-jobs-pull-requests:
     if: ${{ always() && github.event_name == 'pull_request' }}
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-4
     timeout-minutes: 1
     permissions: {}
     needs:
@@ -818,12 +668,8 @@ jobs:
         format,
         knip,
         test-js,
-        test-integrations,
         test-proxy-server,
-        test-block-snapshots,
-        test-component-snapshots,
-        test-e2e-api-reference,
-        test-e2e-scalar-app,
+        test-e2e,
         types,
         verify-generated-docs,
       ]
