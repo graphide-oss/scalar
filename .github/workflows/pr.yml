@@ -78,7 +78,7 @@ jobs:
           compression-level: 0
 
   check-changes:
-    runs-on: graphide-linux-x64-8
+    runs-on: graphide-linux-x64-4
     timeout-minutes: 5
     permissions:
       contents: read
@@ -103,7 +103,7 @@ jobs:
 
   format:
     if: github.event_name == 'pull_request'
-    runs-on: graphide-linux-x64-16
+    runs-on: graphide-linux-x64-8
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
@@ -112,9 +112,6 @@ jobs:
         uses: actions/setup-node@v7.1.0
         with:
           node-version-file: '.nvmrc'
-          cache: 'pnpm'
-          # prettier and biome versions are pinned in package.json
-          cache-dependency-path: 'package.json'
       # Install only root dependencies
       - name: Install dev dependencies
         run: pnpm install --filter .
@@ -222,7 +219,7 @@ jobs:
   bundle-size:
     needs: [build]
     if: github.event_name == 'pull_request'
-    runs-on: graphide-linux-x64-8
+    runs-on: graphide-linux-x64-4
     timeout-minutes: 5
     continue-on-error: true
     outputs:
@@ -365,7 +362,7 @@ jobs:
 
   types:
     needs: [build]
-    runs-on: graphide-linux-x64-32
+    runs-on: graphide-linux-x64-16
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
@@ -390,7 +387,7 @@ jobs:
   # The cache stays off for the same reason as in the types job above.
   build-apps:
     needs: [build]
-    runs-on: graphide-linux-x64-32
+    runs-on: graphide-linux-x64-16
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
@@ -408,7 +405,7 @@ jobs:
   knip:
     if: github.event_name == 'pull_request'
     needs: [build]
-    runs-on: graphide-linux-x64-16
+    runs-on: graphide-linux-x64-8
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
@@ -428,27 +425,8 @@ jobs:
     needs: [build]
     uses: ./.github/workflows/test-js.yml
 
-  test-integrations:
-    needs: [build]
-    runs-on: graphide-linux-x64-16
-    container:
-      image: scalarapi/playwright-runner:1.65.1
-      options: --privileged
-    env:
-      HOME: '/root'
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - name: Restore pre-built workspace
-        uses: $/.github/actions/restore-build
-      - name: Run tests
-        run: pnpm turbo --filter './integrations/**' --only test
-        # For now we will integrate the E2E tests with the integrations tests as they are quite fast and this avoids another job.
-      - name: Run e2e tests
-        run: pnpm --filter @scalar/nuxt test:e2e
-
   test-proxy-server:
-    runs-on: graphide-linux-x64-8
+    runs-on: graphide-linux-x64-4
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
@@ -462,7 +440,7 @@ jobs:
 
   test-server-side-rendering:
     needs: [build]
-    runs-on: graphide-linux-x64-8
+    runs-on: graphide-linux-x64-4
     timeout-minutes: 10
     permissions:
       contents: read
@@ -478,14 +456,15 @@ jobs:
           grep -q "User account created successfully" /tmp/response.html
         timeout-minutes: 2
 
-  test-block-snapshots:
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.head_ref == 'main'
+  test-e2e-ui-integrations:
     needs: [build]
     runs-on: graphide-linux-x64-16
     environment: production-netlify
     container:
       image: scalarapi/playwright-runner:1.65.1
       options: --privileged
+    env:
+      HOME: '/root'
     permissions:
       contents: read
       pull-requests: write
@@ -494,89 +473,18 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - name: Restore pre-built workspace
         uses: $/.github/actions/restore-build
-      - name: Generate new DEPLOY_ID
-        run: echo "DEPLOY_ID=$(pnpx uuid)" >> "$GITHUB_ENV" && echo $DEPLOY_ID
-      - name: Build Storybook (@scalar/blocks)
-        run: pnpm --filter blocks build:storybook
-      - name: Run e2e tests (@scalar/blocks)
-        run: pnpm --filter blocks test:e2e:storybook:ci
-        # Only when the PR is from the same repository
-      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') && vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS != '' }}
-        name: Deploy Playwright Report to Netlify
-        continue-on-error: true
+      - name: Run component snapshots and integration tests in parallel
         run: |
-          pnpm dlx --ignore-scripts netlify@${{ env.NETLIFY_CLI_VERSION }} deploy --no-build --dir "./packages/blocks/playwright-report-storybook" \
-            --message "Deployed from GitHub (${{ env.DEPLOY_ID }})" \
-            --site ${{ vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS }} \
-            --auth ${{ secrets.NETLIFY_AUTH_TOKEN }} \
-            --filter @scalar/blocks \
-            --alias=${{env.DEPLOY_ID}}
-        # Only when the PR is from the same repository
-      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') && vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS != '' }}
-        name: Add Netlify Playwright Report URL to the PR
-        continue-on-error: true
-        uses: daun/playwright-report-summary@v4.0.0
-        with:
-          comment-title: 'Scalar Blocks Snapshot Test Results'
-          icon-style: emojis
-          report-url: https://${{env.DEPLOY_ID}}--scalar-snapshots.netlify.app
-          report-file: packages/blocks/playwright-results-storybook.json
-          report-tag: test-blocks-snapshots
+          set -euo pipefail
+          pnpm --filter components test:e2e:ci & p1=$!
+          (pnpm turbo --filter './integrations/**' --concurrency=100% --only test && pnpm --filter @scalar/nuxt test:e2e) & p2=$!
+          status=0
+          wait "$p1" || status=1
+          wait "$p2" || status=1
+          exit "$status"
 
   test-e2e-api-reference:
     needs: [build]
-    runs-on: graphide-linux-x64-32
-    environment: production-netlify
-    container:
-      image: scalarapi/playwright-runner:1.65.1
-      options: --privileged
-    permissions:
-      contents: read
-      pull-requests: write
-    timeout-minutes: 15
-
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - name: Restore pre-built workspace
-        uses: $/.github/actions/restore-build
-      - name: Generate new DEPLOY_ID
-        run: echo "DEPLOY_ID=$(pnpx uuid)" >> "$GITHUB_ENV" && echo $DEPLOY_ID
-      - name: Build storybook (@scalar/api-reference)
-        run: pnpm --filter api-reference build:storybook
-      - name: Run storybook snapshot tests (@scalar/api-reference)
-        run: pnpm --filter api-reference test:e2e:storybook:ci
-      - name: Run e2e tests (@scalar/api-reference)
-        run: pnpm --filter api-reference test:e2e:ci
-      - name: Run documentation browser tests
-        run: pnpm exec playwright test documentation/playwright/test
-        # Only when the PR is from the same repository
-      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') && vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS != '' }}
-        name: Deploy Playwright Report to Netlify
-        continue-on-error: true
-        run: |
-          pnpm dlx --ignore-scripts netlify@${{ env.NETLIFY_CLI_VERSION }} deploy --no-build --dir "./packages/api-reference/playwright-report" \
-            --message "Deployed from GitHub (${{ env.DEPLOY_ID }})" \
-            --site ${{ vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS }} \
-            --auth ${{ secrets.NETLIFY_AUTH_TOKEN }} \
-            --filter @scalar/components \
-            --alias=${{env.DEPLOY_ID}}
-        # Only when the PR is from the same repository
-      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') && vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS != '' }}
-        name: Add Netlify Playwright Report URL to the PR
-        continue-on-error: true
-        uses: daun/playwright-report-summary@v4.0.0
-        with:
-          comment-title: 'Scalar References End to End Test Results'
-          icon-style: emojis
-          report-url: https://${{env.DEPLOY_ID}}--scalar-snapshots.netlify.app
-          report-file: packages/api-reference/playwright-results.json
-          report-tag: test-references-e2e
-          footer: |
-            > [!IMPORTANT]
-            > These tests include snapshots that may need to be updated if there are intentional changes to the UI components. To update the snapshots run `pnpm test:e2e --update-snapshots` in `packages/api-reference` and commit the changes.
-
-  test-e2e-scalar-app:
-    needs: [build]
     runs-on: graphide-linux-x64-16
     environment: production-netlify
     container:
@@ -586,76 +494,36 @@ jobs:
       contents: read
       pull-requests: write
     timeout-minutes: 15
-
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Restore pre-built workspace
         uses: $/.github/actions/restore-build
-      - name: Generate new DEPLOY_ID
-        run: echo "DEPLOY_ID=$(pnpx uuid)" >> "$GITHUB_ENV" && echo $DEPLOY_ID
-      - name: Run e2e tests (scalar-app)
-        run: pnpm --filter scalar-app test:e2e:ci
-      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') && vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS != '' }}
-        name: Deploy Playwright Report to Netlify
+      - name: Run api-reference e2e (shard 1/2), storybook snapshots, and docs tests
+        if: matrix.shard == 1
         run: |
-          pnpm dlx --ignore-scripts netlify@${{ env.NETLIFY_CLI_VERSION }} deploy --no-build --dir "./projects/scalar-app/playwright-report" \
-            --message "Deployed from GitHub (${{ env.DEPLOY_ID }})" \
-            --site ${{ vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS }} \
-            --auth ${{ secrets.NETLIFY_AUTH_TOKEN }} \
-            --filter @scalar/components \
-            --alias=${{env.DEPLOY_ID}}
-      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') && vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS != '' }}
-        name: Add Netlify Playwright Report URL to the PR
-        uses: daun/playwright-report-summary@v4.0.0
-        with:
-          comment-title: 'Scalar App End to End Test Results'
-          icon-style: emojis
-          report-url: https://${{env.DEPLOY_ID}}--scalar-snapshots.netlify.app
-          report-file: projects/scalar-app/playwright-results.json
-          report-tag: test-scalar-app-e2e
-
-  test-component-snapshots:
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.head_ref == 'main'
-    needs: [build]
-    runs-on: graphide-linux-x64-32
-    environment: production-netlify
-    container:
-      image: scalarapi/playwright-runner:1.65.1
-      options: --privileged
-    permissions:
-      contents: read
-      pull-requests: write
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - name: Restore pre-built workspace
-        uses: $/.github/actions/restore-build
-      - name: Generate new DEPLOY_ID
-        run: echo "DEPLOY_ID=$(pnpx uuid)" >> "$GITHUB_ENV" && echo $DEPLOY_ID
-      - name: Run e2e tests (@scalar/components)
-        run: pnpm --filter components test:e2e:ci
-        # Only when the PR is from the same repository
-      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') && vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS != '' }}
-        name: Deploy Playwright Report to Netlify
-        continue-on-error: true
+          set -euo pipefail
+          pnpm --filter api-reference exec playwright test --shard=1/2 & p1=$!
+          (pnpm --filter api-reference build:storybook && pnpm --filter api-reference test:e2e:storybook:ci && pnpm exec playwright test documentation/playwright/test) & p2=$!
+          status=0
+          wait "$p1" || status=1
+          wait "$p2" || status=1
+          exit "$status"
+      - name: Run api-reference e2e (shard 2/2), block snapshots, and scalar-app e2e
+        if: matrix.shard == 2
         run: |
-          pnpm dlx --ignore-scripts netlify@${{ env.NETLIFY_CLI_VERSION }} deploy --no-build --dir "./packages/components/playwright-report" \
-            --message "Deployed from GitHub (${{ env.DEPLOY_ID }})" \
-            --site ${{ vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS }} \
-            --auth ${{ secrets.NETLIFY_AUTH_TOKEN }} \
-            --filter @scalar/components \
-            --alias=${{env.DEPLOY_ID}}
-        # Only when the PR is from the same repository
-      - if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.actor, '[bot]') && vars.NETLIFY_SITE_ID_COMPONENTS_SNAPSHOTS != '' }}
-        name: Add Netlify Playwright Report URL to the PR
-        continue-on-error: true
-        uses: daun/playwright-report-summary@v4.0.0
-        with:
-          comment-title: 'Scalar Components Snapshot Test Results'
-          icon-style: emojis
-          report-url: https://${{env.DEPLOY_ID}}--scalar-snapshots.netlify.app
-          report-file: packages/components/playwright-results.json
-          report-tag: test-components-snapshots
+          set -euo pipefail
+          pnpm --filter api-reference exec playwright test --shard=2/2 & p1=$!
+          (pnpm --filter blocks build:storybook && pnpm --filter blocks test:e2e:storybook:ci) & p2=$!
+          pnpm --filter scalar-app test:e2e:ci & p3=$!
+          status=0
+          wait "$p1" || status=1
+          wait "$p2" || status=1
+          wait "$p3" || status=1
+          exit "$status"
 
   # Path-gated integration build-tests (dotnet/java/rust/python/docker).
   integration-builds:
@@ -794,12 +662,9 @@ jobs:
         format,
         knip,
         test-js,
-        test-integrations,
         test-proxy-server,
-        test-block-snapshots,
-        test-component-snapshots,
+        test-e2e-ui-integrations,
         test-e2e-api-reference,
-        test-e2e-scalar-app,
         types,
         verify-generated-docs,
       ]

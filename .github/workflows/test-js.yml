@@ -4,7 +4,7 @@ name: JS Tests
 # every push to main. The test-packages sharding loop and the test-projects
 # discovery loop live here exactly once so pr.yml and main.yml cannot drift.
 #
-# Both jobs consume the pre-built `build-output` artifact via restore-build -
+# All shards consume the pre-built `build-output` artifact via restore-build -
 # the caller's build job is the single source of truth.
 
 on:
@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   test-packages:
-    runs-on: graphide-linux-x64-32
+    runs-on: graphide-linux-x64-16
     timeout-minutes: 10
     permissions:
       contents: read
@@ -28,13 +28,40 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - name: Restore pre-built workspace
         uses: $/.github/actions/restore-build
-      # Run the fast auxiliary checks in parallel on the lightest shard so they
-      # never add serial latency to the heaviest package test shard.
-      - name: Run auxiliary checks and script tests
-        if: matrix.shard-index == 4
+      # Shards 1 and 2 split the heaviest Vitest suite (@scalar/api-reference)
+      # 50/50 while running project tests (shard 1) and auxiliary checks
+      # (shard 2) in parallel. Shards 3 and 4 split all remaining packages
+      # using deterministic weight balancing.
+      - name: Run shard 1 (api-reference 1/2 + project tests)
+        if: matrix.shard-index == 1
+        run: |
+          set -euo pipefail
+          project_args=()
+          for dir in projects/*/; do
+            [ -f "${dir}package.json" ] || continue
+            [ "${dir}" = 'projects/proxy-scalar-com/' ] && continue
+            if grep -q '"test"' "${dir}package.json" 2>/dev/null; then
+              project_args+=(--filter "./${dir%/}")
+            fi
+          done
+          pnpm --filter @scalar/api-reference exec vitest --run --shard=1/2 & p1=$!
+          if [ ${#project_args[@]} -gt 0 ]; then
+            pnpm turbo "${project_args[@]}" --concurrency=100% --only test & p2=$!
+          else
+            p2=""
+          fi
+          status=0
+          wait "$p1" || status=1
+          if [ -n "$p2" ]; then
+            wait "$p2" || status=1
+          fi
+          exit "$status"
+      - name: Run shard 2 (api-reference 2/2 + auxiliary checks)
+        if: matrix.shard-index == 2
         run: |
           set -euo pipefail
           pids=()
+          pnpm --filter @scalar/api-reference exec vitest --run --shard=2/2 & pids+=($!)
           pnpm lint:check:dist-dts-aliases & pids+=($!)
           (pnpm exec tsc --project .github/actions/update-contributors/tsconfig.json && pnpm vitest .github/actions/update-contributors --run) & pids+=($!)
           (pnpm exec tsc --project documentation/assets/tsconfig.test.json && pnpm vitest documentation/assets --run) & pids+=($!)
@@ -48,21 +75,13 @@ jobs:
             fi
           done
           exit "$status"
-      # Packages are spread across shards by their rough test duration, so the
-      # few slow suites never pile up on one shard. Every shard runs the same
-      # deterministic greedy assignment (heaviest package to the lightest
-      # shard) and keeps only its own packages.
-      #
-      # `--only` skips the `^build` dependencies: restore-build already put
-      # every dist/ in place, and letting turbo rebuild them on a cache miss
-      # used to cost each shard a minute or more.
-      - name: Run tests
+      - name: Run remaining package tests (shards 3 and 4)
+        if: matrix.shard-index == 3 || matrix.shard-index == 4
         run: |
           # Rough test durations in seconds, measured in CI. Only the suites
           # that dominate the run are listed; everything else counts as 5.
-          # Update these when a suite grows or shrinks a lot.
+          # api-reference is handled by shards 1 and 2 above.
           declare -A weights=(
-            [api-reference]=160
             [api-client]=140
             [components]=110
             [blocks]=110
@@ -84,13 +103,14 @@ jobs:
             [oas-utils]=15
             [json-magic]=10
           )
-          shard_total=${{ matrix.shard-total }}
-          shard_index=${{ matrix.shard-index }}
+          shard_total=2
+          shard_index=$(( ${{ matrix.shard-index }} - 2 ))
 
           entries=()
           for dir in packages/*/; do
+            name=$(basename "$dir")
+            [ "$name" = 'api-reference' ] && continue
             if grep -q '"test"' "${dir}package.json" 2>/dev/null; then
-              name=$(basename "$dir")
               entries+=("${weights[$name]:-5} ${dir%/}")
             fi
           done
@@ -110,38 +130,9 @@ jobs:
             fi
           done < <(printf '%s\n' "${entries[@]}" | sort -k1,1nr -k2,2)
 
-          echo "Estimated shard weights: ${totals[*]}"
+          echo "Estimated shard weights (non-api-reference): ${totals[*]}"
           if [ ${#args[@]} -eq 0 ]; then
             echo "No packages assigned to this shard, skipping."
             exit 0
           fi
-          pnpm turbo "${args[@]}" --concurrency=100% --only test
-
-  # pnpm workspaces under projects/* with a `test` script. Excludes
-  # projects/proxy-scalar-com (Go) - those run in test-proxy-server.
-  test-projects:
-    runs-on: graphide-linux-x64-16
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - name: Restore pre-built workspace
-        uses: $/.github/actions/restore-build
-      - name: Run project tests
-        run: |
-          args=()
-          for dir in projects/*/; do
-            [ -f "${dir}package.json" ] || continue
-            [ "${dir}" = 'projects/proxy-scalar-com/' ] && continue
-            if grep -q '"test"' "${dir}package.json" 2>/dev/null; then
-              args+=(--filter "./${dir%/}")
-            fi
-          done
-          if [ ${#args[@]} -eq 0 ]; then
-            echo "No projects with a pnpm test script (excluding Go proxy), skipping."
-            exit 0
-          fi
-          # `--only`: the packages these projects depend on are already
-          # restored from the build artifact, so do not rebuild them.
           pnpm turbo "${args[@]}" --concurrency=100% --only test
