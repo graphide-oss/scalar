@@ -380,14 +380,14 @@ jobs:
       # stay off. With `--only`, a task's hash no longer covers the packages
       # it depends on, so a cached pass would be replayed even after an
       # upstream package changed its types.
-      - name: Check types (api-reference and api-client)
+      - name: Check types (api-reference)
         if: matrix.shard == 1
         run: |
-          pnpm turbo --concurrency=100% --only --cache=local: --filter @scalar/api-reference --filter @scalar/api-client types:check
+          pnpm turbo --concurrency=100% --only --cache=local: --filter @scalar/api-reference types:check
       - name: Check types (remaining packages)
         if: matrix.shard == 2
         run: |
-          pnpm turbo ${{ env.TURBO_FLAGS }} --only --cache=local: --filter '!@scalar/api-reference' --filter '!@scalar/api-client' types:check
+          pnpm turbo ${{ env.TURBO_FLAGS }} --only --cache=local: --filter '!@scalar/api-reference' types:check
 
   # Builds the examples, projects and tooling that the build job leaves out
   # (it only builds packages and integrations). They depend on those packages,
@@ -493,59 +493,67 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Restore pre-built workspace
         uses: $/.github/actions/restore-build
-      - name: Run shard 1 (api-reference e2e 1/4 + storybook snapshots + docs tests)
+      - name: Run shard 1 (api-reference e2e 1/5 + docs tests)
         if: matrix.shard == 1
         shell: bash
         run: |
           set -euo pipefail
-          pnpm --filter api-reference exec playwright test --shard=1/4 & p1=$!
-          (pnpm --filter api-reference build:storybook && pnpm --filter api-reference test:e2e:storybook:ci && pnpm exec playwright test documentation/playwright/test) & p2=$!
+          pnpm --filter api-reference exec playwright test --shard=1/5 & p1=$!
+          pnpm exec playwright test documentation/playwright/test & p2=$!
           status=0
           wait "$p1" || status=1
           wait "$p2" || status=1
           exit "$status"
-      - name: Run shard 2 (api-reference e2e 2/4 + block snapshots)
+      - name: Run shard 2 (api-reference e2e 2/5 + api-reference storybook snapshots)
         if: matrix.shard == 2
         shell: bash
         run: |
           set -euo pipefail
-          pnpm --filter api-reference exec playwright test --shard=2/4 & p1=$!
+          pnpm --filter api-reference exec playwright test --shard=2/5 & p1=$!
+          (pnpm --filter api-reference build:storybook && pnpm --filter api-reference test:e2e:storybook:ci) & p2=$!
+          status=0
+          wait "$p1" || status=1
+          wait "$p2" || status=1
+          exit "$status"
+      - name: Run shard 3 (api-reference e2e 3/5 + block snapshots)
+        if: matrix.shard == 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --filter api-reference exec playwright test --shard=3/5 & p1=$!
           (pnpm --filter blocks build:storybook && pnpm --filter blocks test:e2e:storybook:ci) & p2=$!
           status=0
           wait "$p1" || status=1
           wait "$p2" || status=1
           exit "$status"
-      - name: Run shard 3 (api-reference e2e 3/4 + scalar-app e2e)
-        if: matrix.shard == 3
+      - name: Run shard 4 (api-reference e2e 4/5)
+        if: matrix.shard == 4
+        shell: bash
+        run: pnpm --filter api-reference exec playwright test --shard=4/5
+      - name: Run shard 5 (api-reference e2e 5/5)
+        if: matrix.shard == 5
+        shell: bash
+        run: pnpm --filter api-reference exec playwright test --shard=5/5
+      - name: Run shard 6 (component snapshots)
+        if: matrix.shard == 6
+        shell: bash
+        run: pnpm --filter components test:e2e:ci
+      - name: Run shard 7 (scalar-app e2e and nuxt e2e in parallel)
+        if: matrix.shard == 7
         shell: bash
         run: |
           set -euo pipefail
-          pnpm --filter api-reference exec playwright test --shard=3/4 & p1=$!
-          pnpm --filter scalar-app test:e2e:ci & p2=$!
+          pnpm --filter scalar-app test:e2e:ci & p1=$!
+          pnpm --filter @scalar/nuxt test:e2e & p2=$!
           status=0
           wait "$p1" || status=1
           wait "$p2" || status=1
           exit "$status"
-      - name: Run shard 4 (api-reference e2e 4/4)
-        if: matrix.shard == 4
-        shell: bash
-        run: pnpm --filter api-reference exec playwright test --shard=4/4
-      - name: Run shard 5 (component snapshots)
-        if: matrix.shard == 5
-        shell: bash
-        run: pnpm --filter components test:e2e:ci
-      - name: Run shard 6 (integration unit and nuxt e2e tests)
-        if: matrix.shard == 6
-        shell: bash
-        run: |
-          set -euo pipefail
-          pnpm turbo --filter './integrations/**' --concurrency=100% --only test
-          pnpm --filter @scalar/nuxt test:e2e
 
   # Path-gated integration build-tests (dotnet/java/rust/python/docker).
   integration-builds:

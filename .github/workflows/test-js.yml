@@ -22,27 +22,31 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard-index: [1, 2, 3, 4, 5, 6, 7, 8]
-        shard-total: [8]
+        shard-index: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        shard-total: [10]
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Restore pre-built workspace
         uses: $/.github/actions/restore-build
-      - name: Run shard 1 (api-reference 1/3)
+      - name: Run shard 1 (api-reference 1/4)
         if: matrix.shard-index == 1
         shell: bash
-        run: pnpm --filter @scalar/api-reference exec vitest --run --shard=1/3
-      - name: Run shard 2 (api-reference 2/3)
+        run: pnpm --filter @scalar/api-reference exec vitest --run --shard=1/4
+      - name: Run shard 2 (api-reference 2/4)
         if: matrix.shard-index == 2
         shell: bash
-        run: pnpm --filter @scalar/api-reference exec vitest --run --shard=2/3
-      - name: Run shard 3 (api-reference 3/3 + auxiliary checks)
+        run: pnpm --filter @scalar/api-reference exec vitest --run --shard=2/4
+      - name: Run shard 3 (api-reference 3/4)
         if: matrix.shard-index == 3
+        shell: bash
+        run: pnpm --filter @scalar/api-reference exec vitest --run --shard=3/4
+      - name: Run shard 4 (api-reference 4/4 + auxiliary checks)
+        if: matrix.shard-index == 4
         shell: bash
         run: |
           set -euo pipefail
           pids=()
-          pnpm --filter @scalar/api-reference exec vitest --run --shard=3/3 & pids+=($!)
+          pnpm --filter @scalar/api-reference exec vitest --run --shard=4/4 & pids+=($!)
           pnpm lint:check:dist-dts-aliases & pids+=($!)
           (pnpm exec tsc --project .github/actions/update-contributors/tsconfig.json && pnpm vitest .github/actions/update-contributors --run) & pids+=($!)
           (pnpm exec tsc --project documentation/assets/tsconfig.test.json && pnpm vitest documentation/assets --run) & pids+=($!)
@@ -56,21 +60,28 @@ jobs:
             fi
           done
           exit "$status"
-      - name: Run shard 4 (api-client 1/2)
-        if: matrix.shard-index == 4
-        shell: bash
-        run: pnpm --filter @scalar/api-client exec vitest --run --shard=1/2
-      - name: Run shard 5 (api-client 2/2)
+      - name: Run shard 5 (api-client 1/2 + integration unit tests)
         if: matrix.shard-index == 5
         shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --filter @scalar/api-client exec vitest --run --shard=1/2 & p1=$!
+          pnpm turbo --filter './integrations/**' --concurrency=100% --only test & p2=$!
+          status=0
+          wait "$p1" || status=1
+          wait "$p2" || status=1
+          exit "$status"
+      - name: Run shard 6 (api-client 2/2)
+        if: matrix.shard-index == 6
+        shell: bash
         run: pnpm --filter @scalar/api-client exec vitest --run --shard=2/2
-      - name: Run remaining package tests (shards 6 and 7)
-        if: matrix.shard-index == 6 || matrix.shard-index == 7
+      - name: Run remaining package tests (shards 7, 8, and 9)
+        if: matrix.shard-index == 7 || matrix.shard-index == 8 || matrix.shard-index == 9
         shell: bash
         run: |
           # Rough test durations in seconds, measured in CI. Only the suites
           # that dominate the run are listed; everything else counts as 5.
-          # api-reference (shards 1-3) and api-client (shards 4-5) run above.
+          # api-reference (shards 1-4) and api-client (shards 5-6) run above.
           declare -A weights=(
             [components]=110
             [blocks]=110
@@ -92,8 +103,8 @@ jobs:
             [oas-utils]=15
             [json-magic]=10
           )
-          shard_total=2
-          shard_index=$(( ${{ matrix.shard-index }} - 5 ))
+          shard_total=3
+          shard_index=$(( ${{ matrix.shard-index }} - 6 ))
 
           entries=()
           for dir in packages/*/; do
@@ -126,8 +137,8 @@ jobs:
             exit 0
           fi
           pnpm turbo "${args[@]}" --concurrency=100% --only test
-      - name: Run shard 8 (project tests)
-        if: matrix.shard-index == 8
+      - name: Run shard 10 (project tests)
+        if: matrix.shard-index == 10
         shell: bash
         run: |
           args=()
